@@ -29,7 +29,11 @@ let (_, audio) = try loadAudioArray(from: audioURL, sampleRate: 16000)
 let model = try await CohereTranscribe2Model.fromPretrained(
     "nativ-community/cohere-transcribe-2.0-nano-8bit")
 let parameters = STTGenerateParameters(maxTokens: 1024, temperature: 0, language: "en")
-let options = CohereTranscribe2Options(transcriptMode: .clean, wordTimestamps: true)
+let options = CohereTranscribe2Options(
+    transcriptMode: .clean,
+    wordTimestamps: true,
+    contextTerms: ["Voxtral", "MLXAudioSTT", "GPT-4o"]
+)
 let output = try model.generate(audio: audio, generationParameters: parameters, options: options)
 print(output.text)
 for segment in output.segments ?? [] {
@@ -89,4 +93,9 @@ SRT and VTT use chunk-level segments.
   They combine CTC alignment with the model's word-boundary head.
 - Use `.verbatim` to retain the model's verbatim transcription style, or `.clean` for its clean
   transcription prompt. Both modes support timestamps and automatic language detection.
+- Supply domain vocabulary or prompt context via `CohereTranscribe2Options(context:)` or
+  `CohereTranscribe2Options(contextTerms:maxContextTokens:)` (mutually exclusive). Context tokens
+  are spliced between `<|startofcontext|>` and `<|startoftranscript|>` for every chunk.
+  `encodeContextTerms(_:maxTokens:)` deduplicates terms by lowercased alphanumeric characters and
+  packs comma-separated entries without splitting mid-term.
 - Timestamp requests fail explicitly if the checkpoint lacks alignment heads.

@@ -30,6 +30,51 @@ private let cohere2TestTokenizer = Data(#"""
      "decoder":{"type":"ByteFallback"}}
     """#.utf8)
 
+private let cohere2PromptTestTokenizer = Data(#"""
+    {"model":{"type":"BPE",
+              "vocab":{
+                "<unk>":0,"<|pnc|>":1,"<pad>":2,"<|endoftext|>":3,"<|startoftranscript|>":4,
+                "▁":5,"<|verbatim|>":6,"<|startofcontext|>":7,"<|unklang|>":8,"<|en|>":9,
+                "<|clean|>":10,"l":11,",":12,"▁,":13,"a":14,"b":15,"c":16,"f":17,"é":18,
+                "g":19,"p":20,"t":21,"-":22,"4":23,"5":24,"!":25,"?":26,
+                "▁a":27,"▁b":28,"▁c":29,"▁g":30,"▁gp":31
+              },
+              "unk_token":"<unk>","byte_fallback":false,
+              "merges":[
+                "▁ ,","▁ a","▁ b","▁ c","▁ g","▁g p"
+              ]},
+     "normalizer":{"type":"Sequence","normalizers":[
+       {"type":"Prepend","prepend":"▁"},
+       {"type":"Replace","pattern":{"String":" "},"content":"▁"}
+     ]},
+     "added_tokens":[
+       {"id":0,"content":"<unk>","special":true},
+       {"id":1,"content":"<|pnc|>","special":true},
+       {"id":2,"content":"<pad>","special":true},
+       {"id":3,"content":"<|endoftext|>","special":true},
+       {"id":4,"content":"<|startoftranscript|>","special":true},
+       {"id":6,"content":"<|verbatim|>","special":true},
+       {"id":7,"content":"<|startofcontext|>","special":true},
+       {"id":8,"content":"<|unklang|>","special":true},
+       {"id":9,"content":"<|en|>","special":true},
+       {"id":10,"content":"<|clean|>","special":true}
+     ],
+     "decoder":{"type":"Sequence","decoders":[
+       {"type":"Replace","pattern":{"String":"▁"},"content":" "},
+       {"type":"Fuse"},
+       {"type":"Strip","content":" ","start":1,"stop":0}
+     ]}}
+    """#.utf8)
+
+private func makeCohere2PromptTestModel() throws -> CohereTranscribe2Model {
+    let model = CohereTranscribe2Model(try tinyCohere2Config())
+    let json = try #require(JSONSerialization.jsonObject(with: cohere2PromptTestTokenizer) as? [NSString: Any])
+    model.tokenizer = try AutoTokenizer.from(
+        tokenizerConfig: ["tokenizer_class": "TokenizersBackend", "unk_token": "<unk>"],
+        tokenizerData: Config(json))
+    return model
+}
+
 private func tinyCohere2Config() throws -> CohereTranscribe2Config {
     try JSONDecoder().decode(CohereTranscribe2Config.self, from: Data(tinyCohere2ConfigJSON.utf8))
 }
@@ -368,6 +413,116 @@ struct CohereTranscribe2Tests {
         #expect(result.map { [$0.0, $0.1] } == [[3, 12], [17, 26]])
         #expect(throws: (any Error).self) {
             try CohereTranscribe2WordAligner.placeBoundaries(startScores: [0, 0], endScores: [0, 0], anchors: [(0, 1)])
+        }
+    }
+
+    @Test func promptTokensPreserveEmptyContextParityAndSpliceRawContext() throws {
+        let model = try makeCohere2PromptTestModel()
+        let baseline = try model.promptTokens(language: "en", transcriptMode: "clean")
+        #expect(baseline == [5, 7, 4, 1, 10, 9])
+        #expect(try model.promptTokens(language: "en", transcriptMode: "clean", context: nil, contextTerms: []) == baseline)
+        #expect(try model.promptTokens(language: "en", transcriptMode: "clean", context: "", contextTerms: []) == baseline)
+        #expect(try model.promptTokens(language: "en", transcriptMode: "clean", context: "   \n ", contextTerms: []) == baseline)
+        #expect(try model.promptTokens(language: "en", transcriptMode: "clean", contextTerms: ["", "  "]) == baseline)
+
+        let rawContext = "ab, gpt-4"
+        let expectedContextIds = try #require(model.tokenizer).encode(text: rawContext, addSpecialTokens: false)
+        #expect(expectedContextIds == [27, 15, 12, 31, 21, 22, 23])
+        let withContext = try model.promptTokens(language: "en", transcriptMode: "clean", context: rawContext)
+        #expect(withContext == [5, 7] + expectedContextIds + [4, 1, 10, 9])
+
+        let capped = try model.promptTokens(
+            language: "en", transcriptMode: "clean", context: rawContext, maxContextTokens: 2)
+        #expect(capped == [5, 7, 27, 15, 4, 1, 10, 9])
+    }
+
+    @Test func encodeContextTermsDeduplicatesPacksAndStopsWithoutSplitting() throws {
+        let model = try makeCohere2PromptTestModel()
+        let tokenizer = try #require(model.tokenizer)
+
+        // Deduplicates trimmed terms by lowercased letters/digits (preserving digits like 4 vs 5,
+        // Unicode letters like café, and falling back to lowercased string for punctuation-only terms).
+        let terms = [
+            "  ab  ", "", "   ", "AB", "a-b",
+            "gpt-4", "gpt 4", "gpt-5",
+            "café", "CAFÉ",
+            "!!", "!!", "??",
+        ]
+        let expectedPieces = ["ab", ", gpt-4", ", gpt-5", ", café", ", !!", ", ??"]
+        let pieceIds = expectedPieces.map { tokenizer.encode(text: $0, addSpecialTokens: false) }
+        #expect(pieceIds[0] == [27, 15])
+        #expect(pieceIds[1] == [13, 31, 21, 22, 23])
+
+        let full = try model.encodeContextTerms(terms, maxTokens: 256)
+        #expect(full == pieceIds.flatMap { $0 })
+
+        // Verify promptTokens splices packed terms between <|startofcontext|> and <|startoftranscript|>.
+        let prompt = try model.promptTokens(language: "en", transcriptMode: "verbatim", contextTerms: terms)
+        #expect(prompt == [5, 7] + full + [4, 1, 6, 9])
+
+        // Cap mid-way into entry 1 (", gpt-4"): must stop before exceeding maxTokens without splitting entry 1.
+        let firstCount = pieceIds[0].count
+        let secondCount = pieceIds[1].count
+        let cappedBeforeSecond = try model.encodeContextTerms(terms, maxTokens: firstCount + secondCount - 1)
+        #expect(cappedBeforeSecond == pieceIds[0])
+
+        let cappedExactSecond = try model.encodeContextTerms(terms, maxTokens: firstCount + secondCount)
+        #expect(cappedExactSecond == pieceIds[0] + pieceIds[1])
+
+        // First term itself larger than maxTokens -> returns empty without splitting.
+        let tooSmall = try model.encodeContextTerms(["gpt-4", "ab"], maxTokens: 3)
+        #expect(tooSmall.isEmpty)
+        #expect(try model.encodeContextTerms(terms, maxTokens: 0).isEmpty)
+    }
+
+    @Test func promptTokensRejectsInvalidContextCombinations() throws {
+        let model = try makeCohere2PromptTestModel()
+        #expect(throws: STTError.self) {
+            try model.promptTokens(language: "en", context: "ab", contextTerms: ["gpt-4"])
+        }
+        #expect(throws: STTError.self) {
+            try model.promptTokens(language: "en", context: "ab", contextTerms: ["  "])
+        }
+        #expect(throws: STTError.self) {
+            try model.promptTokens(language: "en", maxContextTokens: -1)
+        }
+        #expect(throws: STTError.self) {
+            try model.encodeContextTerms(["ab"], maxTokens: -1)
+        }
+    }
+
+    @Test func transcribeWithContextEnforcesBudgetAndTracksPromptTokens() throws {
+        let model = try makeCohere2PromptTestModel()
+        model.train(false)
+        // Tiny audio (>= 160 samples = 1 hop) so transcribe runs the decoder path.
+        let audio = MLXArray.zeros([1600])
+        let params = STTGenerateParameters(maxTokens: 2, temperature: 0, language: "en")
+
+        // Preserves existing 3-argument CohereTranscribe2Options initializer compatibility.
+        let baselineOptions = CohereTranscribe2Options(transcriptMode: .clean, wordTimestamps: false, inputSampleRate: 16_000)
+        let baselineOutput = try model.generate(audio: audio, generationParameters: params, options: baselineOptions)
+        #expect(baselineOutput.promptTokens == 6)
+
+        let terms = ["ab", "gpt-4", "café"]
+        let expectedPrompt = try model.promptTokens(language: "en", transcriptMode: "clean", contextTerms: terms)
+        #expect(expectedPrompt.count > 6)
+
+        let contextOptions = CohereTranscribe2Options(
+            transcriptMode: .clean, wordTimestamps: false, inputSampleRate: 16_000, contextTerms: terms)
+        let contextOutput = try model.generate(audio: audio, generationParameters: params, options: contextOptions)
+        #expect(contextOutput.promptTokens == expectedPrompt.count)
+        #expect(contextOutput.totalTokens == contextOutput.promptTokens + contextOutput.generationTokens)
+
+        let rawOptions = CohereTranscribe2Options(transcriptMode: .clean, context: "ab, gpt-4")
+        let expectedRawPrompt = try model.promptTokens(language: "en", transcriptMode: "clean", context: "ab, gpt-4")
+        let rawOutput = try model.generate(audio: audio, generationParameters: params, options: rawOptions)
+        #expect(rawOutput.promptTokens == expectedRawPrompt.count)
+
+        // Oversized prompt (>= maxPositionEmbeddings == 64) must fail with STTError.invalidInput.
+        let oversizedContext = Array(repeating: "ab", count: 35).joined(separator: " ")
+        let oversizedOptions = CohereTranscribe2Options(transcriptMode: .clean, context: oversizedContext)
+        #expect(throws: STTError.self) {
+            try model.generate(audio: audio, generationParameters: params, options: oversizedOptions)
         }
     }
 }
