@@ -210,6 +210,7 @@ public struct VoxtralRealtimeConfig: Codable, Sendable {
     public var bosTokenId: Int
     public var eosTokenId: Int
     public var streamingPadTokenId: Int
+    public var streamingWordTokenId: Int
     public var nLeftPadTokens: Int
 
     enum CodingKeys: String, CodingKey {
@@ -223,6 +224,7 @@ public struct VoxtralRealtimeConfig: Codable, Sendable {
         case bosTokenId = "bos_token_id"
         case eosTokenId = "eos_token_id"
         case streamingPadTokenId = "streaming_pad_token_id"
+        case streamingWordTokenId = "streaming_word_token_id"
         case nLeftPadTokens = "n_left_pad_tokens"
     }
 
@@ -241,7 +243,8 @@ public struct VoxtralRealtimeConfig: Codable, Sendable {
         bosTokenId: Int = 1,
         eosTokenId: Int = 2,
         streamingPadTokenId: Int = 32,
-        nLeftPadTokens: Int = 32
+        nLeftPadTokens: Int = 32,
+        streamingWordTokenId: Int = 33
     ) {
         self.modelType = modelType
         self.encoderArgs = encoderArgs
@@ -253,6 +256,7 @@ public struct VoxtralRealtimeConfig: Codable, Sendable {
         self.bosTokenId = bosTokenId
         self.eosTokenId = eosTokenId
         self.streamingPadTokenId = streamingPadTokenId
+        self.streamingWordTokenId = streamingWordTokenId
         self.nLeftPadTokens = nLeftPadTokens
     }
 
@@ -276,9 +280,79 @@ public struct VoxtralRealtimeConfig: Codable, Sendable {
         bosTokenId = try c.decodeIfPresent(Int.self, forKey: .bosTokenId) ?? 1
         eosTokenId = try c.decodeIfPresent(Int.self, forKey: .eosTokenId) ?? 2
         streamingPadTokenId = try c.decodeIfPresent(Int.self, forKey: .streamingPadTokenId) ?? 32
+        streamingWordTokenId = try c.decodeIfPresent(Int.self, forKey: .streamingWordTokenId) ?? 33
         nLeftPadTokens = try c.decodeIfPresent(Int.self, forKey: .nLeftPadTokens) ?? 32
 
         vocabSize = try c.decodeIfPresent(Int.self, forKey: .vocabSize) ?? self.decoder.vocabSize
         hiddenSize = try c.decodeIfPresent(Int.self, forKey: .hiddenSize) ?? self.decoder.dim
+    }
+}
+
+/// Greedy decoding nudge for low-latency (e.g. 80 ms) Voxtral Realtime checkpoints.
+///
+/// Accumulates the softmax probability of `[STREAMING_WORD]` across the last `windowSize`
+/// waiting frames; once the rolling sum reaches `threshold` on a `[STREAMING_PAD]` argmax
+/// frame, forces `[STREAMING_WORD]` and resets the window. An optional `wordBonus` is added
+/// to the `[STREAMING_WORD]` logit before computing argmax and word probability.
+public struct VoxtralRealtimeWordNudge: Equatable, Sendable {
+    public var windowSize: Int
+    public var threshold: Float
+    public var wordBonus: Float
+
+    public init(
+        windowSize: Int = 12,
+        threshold: Float = 0.5,
+        wordBonus: Float = 0.0
+    ) {
+        self.windowSize = windowSize
+        self.threshold = threshold
+        self.wordBonus = wordBonus
+    }
+}
+
+/// Stateful ring buffer implementing `VoxtralRealtimeWordNudge` during greedy decoding.
+public struct VoxtralRealtimeWordNudgeState: Equatable, Sendable {
+    public let config: VoxtralRealtimeWordNudge
+    public let padTokenId: Int
+    public let wordTokenId: Int
+    private var history: [Float]
+    private var step: Int = 0
+
+    public init(
+        config: VoxtralRealtimeWordNudge,
+        padTokenId: Int,
+        wordTokenId: Int
+    ) {
+        self.config = config
+        self.padTokenId = padTokenId
+        self.wordTokenId = wordTokenId
+        self.history = Array(repeating: 0, count: max(0, config.windowSize))
+    }
+
+    /// Apply one greedy decoding step. `argmaxToken` and `wordProbability` must be computed
+    /// after adding `config.wordBonus` to `logits[wordTokenId]`.
+    public mutating func selectToken(argmaxToken: Int, wordProbability: Float) -> Int {
+        var chosen = argmaxToken
+        if config.windowSize > 0 {
+            history[step % config.windowSize] = wordProbability
+            step += 1
+            let sum = history.reduce(0, +)
+            if sum >= config.threshold && argmaxToken == padTokenId {
+                chosen = wordTokenId
+            }
+            if chosen != padTokenId {
+                for index in history.indices {
+                    history[index] = 0
+                }
+            }
+        }
+        return chosen
+    }
+
+    public mutating func reset() {
+        for index in history.indices {
+            history[index] = 0
+        }
+        step = 0
     }
 }
