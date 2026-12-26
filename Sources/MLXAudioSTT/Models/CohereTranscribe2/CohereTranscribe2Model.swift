@@ -11,12 +11,29 @@ public struct CohereTranscribe2Options: Sendable {
     public var wordTimestamps: Bool
     /// Sample rate of the input waveform, in Hz.
     public var inputSampleRate: Int
+    /// Raw context text spliced between `<|startofcontext|>` and `<|startoftranscript|>`,
+    /// truncated to at most `maxContextTokens` tokens. Mutually exclusive with `contextTerms`.
+    public var context: String?
+    /// Terms deduplicated and comma-packed between `<|startofcontext|>` and `<|startoftranscript|>`,
+    /// stopping before `maxContextTokens` without splitting a term. Mutually exclusive with `context`.
+    public var contextTerms: [String]
+    /// Maximum number of context tokens spliced into the decoder prompt.
+    public var maxContextTokens: Int
 
-    public init(transcriptMode: TranscriptMode = .verbatim, wordTimestamps: Bool = false,
-                inputSampleRate: Int = 16_000) {
+    public init(
+        transcriptMode: TranscriptMode = .verbatim,
+        wordTimestamps: Bool = false,
+        inputSampleRate: Int = 16_000,
+        context: String? = nil,
+        contextTerms: [String] = [],
+        maxContextTokens: Int = 256
+    ) {
         self.transcriptMode = transcriptMode
         self.wordTimestamps = wordTimestamps
         self.inputSampleRate = inputSampleRate
+        self.context = context
+        self.contextTerms = contextTerms
+        self.maxContextTokens = maxContextTokens
     }
 }
 
@@ -101,9 +118,63 @@ public final class CohereTranscribe2Model: Module, STTGenerationModel {
         }
     }
 
-    /// The decoder prompt: the start token, then context, transcript, punctuation, mode and language.
-    public func promptTokens(language: String = "auto", transcriptMode: String = "verbatim") throws -> [Int] {
+    /// Deduplicate and pack context terms into token IDs for the `<|startofcontext|>` slot.
+    ///
+    /// Trims whitespace, skips empty terms, deduplicates by lowercased letters and digits
+    /// (falling back to the lowercased trimmed string when none are present), and encodes
+    /// the first term as `entry` and subsequent terms as `", " + entry`, stopping before
+    /// exceeding `maxTokens` without splitting a term.
+    public func encodeContextTerms(_ terms: [String], maxTokens: Int = 256) throws -> [Int] {
         guard let tokenizer else { throw STTError.modelNotInitialized("Cohere Transcribe 2 tokenizer is not loaded") }
+        guard maxTokens >= 0 else {
+            throw STTError.invalidInput("maxContextTokens must be non-negative")
+        }
+        guard maxTokens > 0, !terms.isEmpty else { return [] }
+
+        var kept: [String] = []
+        var seen: Set<String> = []
+        for term in terms {
+            let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let key = Self.contextTermDedupKey(trimmed)
+            guard seen.insert(key).inserted else { continue }
+            kept.append(trimmed)
+        }
+        guard !kept.isEmpty else { return [] }
+
+        var output: [Int] = []
+        for (index, entry) in kept.enumerated() {
+            let piece = index == 0 ? entry : ", \(entry)"
+            let ids = tokenizer.encode(text: piece, addSpecialTokens: false)
+            if output.count + ids.count > maxTokens {
+                break
+            }
+            output.append(contentsOf: ids)
+        }
+        return output
+    }
+
+    private static func contextTermDedupKey(_ term: String) -> String {
+        let lowered = term.lowercased()
+        let alnum = String(lowered.unicodeScalars.filter {
+            $0.properties.isAlphabetic || $0.properties.generalCategory == .decimalNumber
+        })
+        return alnum.isEmpty ? lowered : alnum
+    }
+
+    /// The decoder prompt: the start token, then context, optional context token IDs, transcript,
+    /// punctuation, mode and language.
+    public func promptTokens(
+        language: String = "auto",
+        transcriptMode: String = "verbatim",
+        context: String? = nil,
+        contextTerms: [String] = [],
+        maxContextTokens: Int = 256
+    ) throws -> [Int] {
+        guard let tokenizer else { throw STTError.modelNotInitialized("Cohere Transcribe 2 tokenizer is not loaded") }
+        guard maxContextTokens >= 0 else {
+            throw STTError.invalidInput("maxContextTokens must be non-negative")
+        }
         let language = language.lowercased()
         guard language == "auto" || Self.languages.contains(language) else {
             throw STTError.invalidInput("Cohere Transcribe 2 doesn't support language \"\(language)\"")
@@ -111,13 +182,34 @@ public final class CohereTranscribe2Model: Module, STTGenerationModel {
         guard ["verbatim", "clean"].contains(transcriptMode) else {
             throw STTError.invalidInput("transcriptMode must be verbatim or clean")
         }
-        let tags = ["startofcontext", "startoftranscript", "pnc", transcriptMode, language == "auto" ? "unklang" : language]
-        return try [config.decoderStartTokenId] + tags.map { tag in
+        let trimmedContext = context?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let hasContext = !trimmedContext.isEmpty
+        if hasContext && !contextTerms.isEmpty {
+            throw STTError.invalidInput("Specify either context or contextTerms, not both")
+        }
+
+        let contextIds: [Int]
+        if hasContext {
+            contextIds = Array(
+                tokenizer.encode(text: trimmedContext, addSpecialTokens: false).prefix(maxContextTokens)
+            )
+        } else if !contextTerms.isEmpty {
+            contextIds = try encodeContextTerms(contextTerms, maxTokens: maxContextTokens)
+        } else {
+            contextIds = []
+        }
+
+        func specialToken(_ tag: String) throws -> Int {
             guard let id = tokenizer.convertTokenToId("<|\(tag)|>") else {
                 throw STTError.modelNotInitialized("The tokenizer has no <|\(tag)|> token")
             }
             return id
         }
+
+        let startOfContext = try specialToken("startofcontext")
+        let suffix = try ["startoftranscript", "pnc", transcriptMode, language == "auto" ? "unklang" : language]
+            .map(specialToken)
+        return [config.decoderStartTokenId, startOfContext] + contextIds + suffix
     }
 
     func transcribe(
@@ -137,7 +229,13 @@ public final class CohereTranscribe2Model: Module, STTGenerationModel {
             return STTOutput(text: "", segments: [], language: p.language)
         }
         let language = (p.language ?? "auto").lowercased()
-        let prompt = try promptTokens(language: language, transcriptMode: options.transcriptMode.rawValue)
+        let prompt = try promptTokens(
+            language: language,
+            transcriptMode: options.transcriptMode.rawValue,
+            context: options.context,
+            contextTerms: options.contextTerms,
+            maxContextTokens: options.maxContextTokens
+        )
         let budget = min(p.maxTokens, config.decoder.maxPositionEmbeddings - prompt.count)
         guard budget > 0 else { throw STTError.invalidInput("Decoder context is too short for the prompt") }
         let sampler: any LogitSampler = p.temperature == 0
