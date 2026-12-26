@@ -22,6 +22,11 @@ private struct VoxtralPrefillContext {
     let startTime: Date
 }
 
+enum VoxtralRealtimeStepPrediction {
+    case greedy(token: MLXArray, wordProbability: MLXArray?)
+    case sampled(logits: MLXArray)
+}
+
 public final class VoxtralRealtimeModel: Module, STTGenerationModel {
     public let config: VoxtralRealtimeConfig
 
@@ -57,19 +62,52 @@ public final class VoxtralRealtimeModel: Module, STTGenerationModel {
         audio: MLXArray,
         generationParameters: STTGenerateParameters
     ) -> STTOutput {
+        generate(
+            audio: audio,
+            generationParameters: generationParameters,
+            transcriptionDelayMs: nil,
+            prefixTokenIds: [],
+            wordNudge: nil
+        )
+    }
+
+    public func generate(
+        audio: MLXArray,
+        generationParameters: STTGenerateParameters,
+        transcriptionDelayMs: Int? = nil,
+        prefixTokenIds: [Int] = [],
+        wordNudge: VoxtralRealtimeWordNudge? = nil
+    ) -> STTOutput {
         let audio1D = audio.ndim > 1 ? audio.mean(axis: -1) : audio
         var context = encodeAndPrefill(
             audio: audio1D,
             verbose: generationParameters.verbose,
-            transcriptionDelayMs: nil
+            transcriptionDelayMs: transcriptionDelayMs,
+            prefixTokenIds: prefixTokenIds
         )
 
         var generated: [Int] = []
         let decodeStart = Date()
-        var prediction = evalPrediction(context.logits, temperature: generationParameters.temperature)
+        let activeNudge = generationParameters.temperature == 0 ? wordNudge : nil
+        var nudgeState = activeNudge.map {
+            VoxtralRealtimeWordNudgeState(
+                config: $0,
+                padTokenId: config.streamingPadTokenId,
+                wordTokenId: config.streamingWordTokenId
+            )
+        }
+        var prediction = evalStepPrediction(
+            context.logits,
+            temperature: generationParameters.temperature,
+            wordNudge: activeNudge
+        )
 
         for pos in context.promptLength..<context.nAudioTotal {
-            let token = readToken(prediction, temperature: generationParameters.temperature)
+            let token = readStepToken(
+                prediction,
+                temperature: generationParameters.temperature,
+                nudgeState: &nudgeState
+            )
             generated.append(token)
 
             // After the last position nothing reads the next prediction.
@@ -92,8 +130,10 @@ public final class VoxtralRealtimeModel: Module, STTGenerationModel {
                 cache: context.cache
             )
             context.cache = next.1
-            prediction = evalPrediction(
-                decoder.logits(next.0[0]), temperature: generationParameters.temperature
+            prediction = evalStepPrediction(
+                decoder.logits(next.0[0]),
+                temperature: generationParameters.temperature,
+                wordNudge: activeNudge
             )
             if generated.count % 256 == 0 {
                 Memory.clearCache()
@@ -206,12 +246,29 @@ public final class VoxtralRealtimeModel: Module, STTGenerationModel {
         audio: MLXArray,
         generationParameters: STTGenerateParameters
     ) -> AsyncThrowingStream<STTGeneration, Error> {
+        generateStream(
+            audio: audio,
+            generationParameters: generationParameters,
+            transcriptionDelayMs: nil,
+            prefixTokenIds: [],
+            wordNudge: nil
+        )
+    }
+
+    public func generateStream(
+        audio: MLXArray,
+        generationParameters: STTGenerateParameters,
+        transcriptionDelayMs: Int? = nil,
+        prefixTokenIds: [Int] = [],
+        wordNudge: VoxtralRealtimeWordNudge? = nil
+    ) -> AsyncThrowingStream<STTGeneration, Error> {
         makeSTTStream { [self] continuation in
             let audio1D = audio.ndim > 1 ? audio.mean(axis: -1) : audio
             var context = encodeAndPrefill(
                 audio: audio1D,
                 verbose: generationParameters.verbose,
-                transcriptionDelayMs: nil
+                transcriptionDelayMs: transcriptionDelayMs,
+                prefixTokenIds: prefixTokenIds
             )
 
             var generated: [Int] = []
@@ -219,13 +276,27 @@ public final class VoxtralRealtimeModel: Module, STTGenerationModel {
             // the whole transcript.
             var transcript = VoxtralRealtimeTranscriptText()
             let decodeStart = Date()
-            var prediction = self.evalPrediction(
-                context.logits, temperature: generationParameters.temperature
+            let activeNudge = generationParameters.temperature == 0 ? wordNudge : nil
+            var nudgeState = activeNudge.map {
+                VoxtralRealtimeWordNudgeState(
+                    config: $0,
+                    padTokenId: config.streamingPadTokenId,
+                    wordTokenId: config.streamingWordTokenId
+                )
+            }
+            var prediction = self.evalStepPrediction(
+                context.logits,
+                temperature: generationParameters.temperature,
+                wordNudge: activeNudge
             )
 
             for pos in context.promptLength..<context.nAudioTotal {
                 try Task.checkCancellation()
-                let token = readToken(prediction, temperature: generationParameters.temperature)
+                let token = readStepToken(
+                    prediction,
+                    temperature: generationParameters.temperature,
+                    nudgeState: &nudgeState
+                )
                 generated.append(token)
 
                 if token != config.eosTokenId {
@@ -256,8 +327,10 @@ public final class VoxtralRealtimeModel: Module, STTGenerationModel {
                     cache: context.cache
                 )
                 context.cache = next.1
-                prediction = evalPrediction(
-                    decoder.logits(next.0[0]), temperature: generationParameters.temperature
+                prediction = evalStepPrediction(
+                    decoder.logits(next.0[0]),
+                    temperature: generationParameters.temperature,
+                    wordNudge: activeNudge
                 )
                 if generated.count % 256 == 0 {
                     Memory.clearCache()
@@ -287,6 +360,40 @@ public final class VoxtralRealtimeModel: Module, STTGenerationModel {
 
             continuation.yield(.result(output))
         }
+    }
+
+    /// Encode domain vocabulary terms into Tekken token IDs for Voxtral Realtime's
+    /// prefix-list biasing slots.
+    ///
+    /// Trims and deduplicates non-empty terms preserving order, encodes each term as `","`
+    /// (without a leading space) plus each whitespace-separated word with a leading space,
+    /// drops the leading comma before the first term, and stops before exceeding `maxSlots`
+    /// without splitting a term.
+    public func encodePrefixTerms(_ terms: [String], maxSlots: Int = 448) -> [Int] {
+        guard maxSlots > 0, let tokenizer, !terms.isEmpty else { return [] }
+        let comma = tokenizer.encode(",")
+        var seen: Set<String> = []
+        var output: [Int] = []
+        var isFirst = true
+
+        for rawTerm in terms {
+            let trimmed = rawTerm.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            let words = trimmed.split(whereSeparator: \.isWhitespace)
+            guard !words.isEmpty else { continue }
+
+            var piece: [Int] = isFirst ? [] : comma
+            for word in words {
+                piece.append(contentsOf: tokenizer.encode(" \(word)"))
+            }
+            if output.count + piece.count > maxSlots {
+                break
+            }
+            output.append(contentsOf: piece)
+            isFirst = false
+        }
+
+        return output
     }
 }
 
@@ -411,23 +518,56 @@ extension VoxtralRealtimeModel {
         return (adapterOut, nAudioTotal, promptLength)
     }
 
+    static func prefixExtraTokenCount(prefixCount: Int, leftPadTokens: Int) -> Int {
+        guard prefixCount > leftPadTokens else { return 0 }
+        return ((prefixCount - leftPadTokens + 31) / 32) * 32
+    }
+
+    func prefixSilenceFrameIndex() -> Int {
+        min(16, max(0, config.nLeftPadTokens - 1))
+    }
+
+    func buildPromptTokenIds(nDelay: Int, prefixTokenIds: [Int]) -> (promptIds: [Int], extra: Int) {
+        let nLeft = config.nLeftPadTokens
+        let extra = Self.prefixExtraTokenCount(prefixCount: prefixTokenIds.count, leftPadTokens: nLeft)
+        let promptLength = 1 + nLeft + nDelay + extra
+        var promptIds = Array(repeating: config.streamingPadTokenId, count: promptLength)
+        promptIds[0] = config.bosTokenId
+        let prefixCount = min(prefixTokenIds.count, nLeft + extra)
+        if prefixCount > 0 {
+            for i in 0..<prefixCount {
+                promptIds[1 + i] = prefixTokenIds[i]
+            }
+        }
+        return (promptIds, extra)
+    }
+
+    func prependSilencePrefix(_ adapter: MLXArray, extra: Int) -> MLXArray {
+        guard extra > 0 else { return adapter }
+        let silenceFrame = min(prefixSilenceFrameIndex(), max(0, adapter.shape[0] - 1))
+        let silRow = adapter[silenceFrame ..< (silenceFrame + 1), 0...]
+        let silPrefix = MLX.broadcast(silRow, to: [extra, adapter.shape[1]])
+        return MLX.concatenated([silPrefix, adapter], axis: 0)
+    }
+
     fileprivate func encodeAndPrefill(
         audio: MLXArray,
         verbose: Bool,
-        transcriptionDelayMs: Int?
+        transcriptionDelayMs: Int?,
+        prefixTokenIds: [Int] = []
     ) -> VoxtralPrefillContext {
         let start = Date()
 
-        let (adapterOut, nAudioTotal, promptLength) = encodeAudio(
+        let (rawAdapterOut, rawNAudioTotal, basePromptLength) = encodeAudio(
             audio: audio,
             transcriptionDelayMs: transcriptionDelayMs
         )
-        let nDelay = promptLength - 1 - config.nLeftPadTokens
+        let nDelay = basePromptLength - 1 - config.nLeftPadTokens
+        let (promptIds, extra) = buildPromptTokenIds(nDelay: nDelay, prefixTokenIds: prefixTokenIds)
+        let adapterOut = prependSilencePrefix(rawAdapterOut, extra: extra)
+        let nAudioTotal = rawNAudioTotal + extra
+        let promptLength = promptIds.count
 
-        let promptIds = [config.bosTokenId] + Array(
-            repeating: config.streamingPadTokenId,
-            count: config.nLeftPadTokens + nDelay
-        )
         let promptIdsMX = MLXArray(promptIds.map(Int32.init))
         let promptTextEmbeds = decoder.embedTokens(promptIdsMX)
 
@@ -488,6 +628,71 @@ extension VoxtralRealtimeModel {
         temperature == 0
             ? prediction.item(Int.self)
             : sample(logits: prediction, temperature: temperature)
+    }
+
+    /// Evaluates the next-token prediction on GPU, optionally pulling only the scalar
+    /// `[STREAMING_WORD]` probability needed by `VoxtralRealtimeWordNudge`.
+    func evalStepPrediction(
+        _ logits: MLXArray,
+        temperature: Float,
+        wordNudge: VoxtralRealtimeWordNudge?
+    ) -> VoxtralRealtimeStepPrediction {
+        guard temperature == 0 else {
+            eval(logits)
+            return .sampled(logits: logits)
+        }
+        guard let nudge = wordNudge else {
+            let token = logits.argMax(axis: -1)
+            eval(token)
+            return .greedy(token: token, wordProbability: nil)
+        }
+        let logits1D = logits.ndim > 1 ? logits.squeezed() : logits
+        let wordId = config.streamingWordTokenId
+        guard wordId >= 0 && wordId < logits1D.shape[0] else {
+            let token = logits1D.argMax(axis: -1)
+            eval(token)
+            return .greedy(token: token, wordProbability: nil)
+        }
+        let base = logits1D.asType(.float32)
+        let adjusted: MLXArray
+        if nudge.wordBonus != 0 {
+            let bumped = (base[wordId] + nudge.wordBonus).reshaped(1)
+            var slices: [MLXArray] = []
+            if wordId > 0 { slices.append(base[0..<wordId]) }
+            slices.append(bumped)
+            if wordId + 1 < base.shape[0] { slices.append(base[(wordId + 1)...]) }
+            adjusted = MLX.concatenated(slices, axis: 0)
+        } else {
+            adjusted = base
+        }
+        let token = adjusted.argMax(axis: -1)
+        if nudge.windowSize > 0 {
+            let pWord = MLX.exp(adjusted[wordId] - MLX.logSumExp(adjusted, axis: -1))
+            eval(token, pWord)
+            return .greedy(token: token, wordProbability: pWord)
+        }
+        eval(token)
+        return .greedy(token: token, wordProbability: nil)
+    }
+
+    func readStepToken(
+        _ prediction: VoxtralRealtimeStepPrediction,
+        temperature: Float,
+        nudgeState: inout VoxtralRealtimeWordNudgeState?
+    ) -> Int {
+        switch prediction {
+        case .greedy(let tokenArray, let wordProbArray):
+            let argmaxToken = tokenArray.item(Int.self)
+            if let wordProbArray, nudgeState != nil {
+                return nudgeState!.selectToken(
+                    argmaxToken: argmaxToken,
+                    wordProbability: wordProbArray.item(Float.self)
+                )
+            }
+            return argmaxToken
+        case .sampled(let logits):
+            return sample(logits: logits, temperature: temperature)
+        }
     }
 
     func sample(logits: MLXArray, temperature: Float) -> Int {

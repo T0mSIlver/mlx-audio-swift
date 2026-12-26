@@ -82,6 +82,9 @@ public final class VoxtralRealtimeStreamSession {
     private let temperature: Float
     private let maxTokens: Int
     private let transcriptionDelayMs: Int?
+    private let prefixTokenIds: [Int]
+    private let wordNudge: VoxtralRealtimeWordNudge?
+    private var nudgeState: VoxtralRealtimeWordNudgeState?
 
     // Only the trailing partial token (chunk ended mid-1280-sample-token) is unfrozen.
     private let frozenGuardTokens = 1
@@ -104,9 +107,12 @@ public final class VoxtralRealtimeStreamSession {
     private var encState: VoxtralRealtimeStreamEncoderState
     private var adapterBuf: MLXArray?
     private var decCache: [VoxtralRealtimeDecoderKVCache?]?
-    /// `evalPrediction` for the next position.
-    private var pendingPrediction: MLXArray?
+    /// Evaluated prediction awaiting read (consumed immediately in the same `step()` call).
+    private var pendingPrediction: VoxtralRealtimeStepPrediction?
+    /// Last emitted token awaiting the next adapter row at `decPos`.
+    private var pendingFeedToken: Int?
     private var decPos = 0
+    private var basePromptLength = 0
     private var promptLength = 0
     private var prefilled = false
     private var done = false
@@ -118,15 +124,35 @@ public final class VoxtralRealtimeStreamSession {
         model: VoxtralRealtimeModel,
         temperature: Float = 0.0,
         maxTokens: Int = 4096,
-        transcriptionDelayMs: Int? = nil
+        transcriptionDelayMs: Int? = nil,
+        prefixTokenIds: [Int] = [],
+        wordNudge: VoxtralRealtimeWordNudge? = nil
     ) {
         self.model = model
         self.temperature = temperature
         self.maxTokens = maxTokens
         self.transcriptionDelayMs = transcriptionDelayMs
+        self.prefixTokenIds = prefixTokenIds
+        self.wordNudge = temperature == 0 ? wordNudge : nil
+        if temperature == 0, let wordNudge {
+            self.nudgeState = VoxtralRealtimeWordNudgeState(
+                config: wordNudge,
+                padTokenId: model.config.streamingPadTokenId,
+                wordTokenId: model.config.streamingWordTokenId
+            )
+        }
         self.encState = VoxtralRealtimeStreamEncoderState(
             layers: model.encoder.transformerLayers.count,
             slidingWindow: model.config.encoderArgs.slidingWindow
+        )
+    }
+
+    /// Extra 32-token-aligned silence-prefixed slots added before audio embeddings when
+    /// `prefixTokenIds.count > config.nLeftPadTokens`.
+    public var prefixExtraTokens: Int {
+        VoxtralRealtimeModel.prefixExtraTokenCount(
+            prefixCount: prefixTokenIds.count,
+            leftPadTokens: model.config.nLeftPadTokens
         )
     }
 
@@ -188,7 +214,8 @@ public final class VoxtralRealtimeStreamSession {
             model.ensureAdaScales(transcriptionDelayMs: transcriptionDelayMs)
             let delayMs = transcriptionDelayMs ?? model.config.transcriptionDelayMs
             nDelayTokens = model.numDelayTokens(delayMs)
-            promptLength = 1 + model.config.nLeftPadTokens + nDelayTokens
+            basePromptLength = 1 + model.config.nLeftPadTokens + nDelayTokens
+            promptLength = basePromptLength + prefixExtraTokens
             melStream = VoxtralRealtimeMelStream(
                 leftPadSamples: model.config.nLeftPadTokens * samplesPerToken,
                 melFilters: model.ensureMelFilters(),
@@ -228,8 +255,8 @@ public final class VoxtralRealtimeStreamSession {
         // never bind before finish (the right-pad spans ≥ 11 tokens past `realRegion`);
         // after the final pad every produced row is decodable.
         let realRegion = model.config.nLeftPadTokens + model.numAudioTokens(realSamplesFed)
-        let emitLimit = final ? convRowCount / ds : max(0, realRegion - frozenGuardTokens)
-        let convFreeze = min(convRowCount / ds, emitLimit) * ds
+        let rawEmitLimit = final ? convRowCount / ds : max(0, realRegion - frozenGuardTokens)
+        let convFreeze = min(convRowCount / ds, rawEmitLimit) * ds
 
         if convFreeze > encState.consumed, let convRows {
             let newEnc = model.encoder.feedIncremental(
@@ -241,16 +268,19 @@ public final class VoxtralRealtimeStreamSession {
         trimRetainedTails()
         freezeEncoderState()
 
-        guard let adapter = adapterBuf else {
-            // Every adapter row was decoded and trimmed. `finish()` still owes the
+        prefillIfNeeded()
+        guard prefilled, let adapter = adapterBuf else {
+            // Either prefill is still waiting for enough left-pad + audio frames, or
+            // every adapter row was decoded and trimmed. `finish()` still owes the
             // cache clear below.
             if final { Memory.clearCache() }
             return Delta(text: "", tokenIds: [])
         }
-        prefillIfNeeded(adapter: adapter)
+        let shiftedEmitLimit = rawEmitLimit + prefixExtraTokens
         let delta = decode(
             adapter: adapter,
-            upTo: min(emitLimit, adapterRowsDropped + adapter.shape[0])
+            upTo: min(shiftedEmitLimit, adapterRowsDropped + adapter.shape[0]),
+            final: final
         )
 
         // Per-step clears re-allocate the working set cold 10x/s and defeat the
@@ -302,49 +332,75 @@ public final class VoxtralRealtimeStreamSession {
         if !arrays.isEmpty { MLX.eval(arrays) }
     }
 
-    private func prefillIfNeeded(adapter: MLXArray) {
-        guard !prefilled, adapter.shape[0] >= promptLength else { return }
+    private func prefillIfNeeded() {
+        guard !prefilled, let rawAdapter = adapterBuf, rawAdapter.shape[0] >= basePromptLength else { return }
         precondition(adapterRowsDropped == 0, "adapter rows were dropped before prefill")
 
-        let nLeft = model.config.nLeftPadTokens
-        let nDelay = promptLength - 1 - nLeft
-        let promptIds = [model.config.bosTokenId]
-            + Array(repeating: model.config.streamingPadTokenId, count: nLeft + nDelay)
+        let extra = prefixExtraTokens
+        let adapter = model.prependSilencePrefix(rawAdapter, extra: extra)
+        if extra > 0 {
+            adapterBuf = adapter
+        }
+
+        let (promptIds, _) = model.buildPromptTokenIds(
+            nDelay: nDelayTokens,
+            prefixTokenIds: prefixTokenIds
+        )
         let promptIdsMX = MLXArray(promptIds.map(Int32.init))
         let promptTextEmbeds = model.decoder.embedTokens(promptIdsMX)
 
         let prefixEmbeds = adapter[0..<promptLength, 0...] + promptTextEmbeds
         let prefill = model.decoder(prefixEmbeds, startPos: 0, cache: nil)
-        pendingPrediction = model.evalPrediction(
-            model.decoder.logits(prefill.0[prefill.0.shape[0] - 1]), temperature: temperature
+        pendingPrediction = model.evalStepPrediction(
+            model.decoder.logits(prefill.0[prefill.0.shape[0] - 1]),
+            temperature: temperature,
+            wordNudge: wordNudge
         )
         decCache = prefill.1
         decPos = promptLength
         prefilled = true
     }
 
-    private func decode(adapter: MLXArray, upTo emitLimit: Int) -> Delta {
+    private func decode(adapter: MLXArray, upTo available: Int, final: Bool) -> Delta {
         guard prefilled else { return Delta(text: "", tokenIds: []) }
 
         let deltaStart = transcript.mark
         var newIds: [Int] = []
-        // Mirrors the offline `generate` loop exactly (append → check → pop trailing
-        // EOS) so the streamed token stream is identical at temperature 0.
-        while decPos < emitLimit {
-            guard let prediction = pendingPrediction else { break }
-            let token = model.readToken(prediction, temperature: temperature)
-            generated.append(token)
-            // Only a trailing EOS is left out of the text, as in `generated`.
-            if token != model.config.eosTokenId {
-                transcript.append(model.streamingTokenBytes(token))
+        // Offline `generate` emits tokens for `pos in promptLength..<nAudioTotal` and stops
+        // feeding the decoder once `pos + 1 == nAudioTotal` (the last adapter row is never
+        // fed). While streaming (`final == false`), the final right-pad guarantees
+        // `nAudioTotal >= available + 12`, so every computed prediction is emitted in the
+        // same `step()` call instead of waiting for the next 80 ms frame.
+        let feedLimit = final ? max(0, available - 1) : available
+
+        while !done {
+            if let prediction = pendingPrediction {
+                if final && decPos >= available {
+                    break
+                }
+                let token = model.readStepToken(
+                    prediction,
+                    temperature: temperature,
+                    nudgeState: &nudgeState
+                )
+                pendingPrediction = nil
+                generated.append(token)
+                // Only a trailing EOS is left out of the text, as in `generated`.
+                if token != model.config.eosTokenId {
+                    transcript.append(model.streamingTokenBytes(token))
+                }
+
+                if token == model.config.eosTokenId || generated.count > maxTokens {
+                    done = true
+                    if generated.last == model.config.eosTokenId { generated.removeLast() }
+                    break
+                }
+                newIds.append(token)
+                pendingFeedToken = token
             }
 
-            if token == model.config.eosTokenId || generated.count > maxTokens {
-                done = true
-                if generated.last == model.config.eosTokenId { generated.removeLast() }
-                break
-            }
-            newIds.append(token)
+            guard decPos < feedLimit, let token = pendingFeedToken else { break }
+            pendingFeedToken = nil
 
             let tokenEmbed = model.decoder.embedToken(tokenId: token)
             let inputEmbed = decPos < adapterRowsDropped + adapter.shape[0]
@@ -356,8 +412,10 @@ public final class VoxtralRealtimeStreamSession {
                 cache: decCache
             )
             decCache = next.1
-            pendingPrediction = model.evalPrediction(
-                model.decoder.logits(next.0[0]), temperature: temperature
+            pendingPrediction = model.evalStepPrediction(
+                model.decoder.logits(next.0[0]),
+                temperature: temperature,
+                wordNudge: wordNudge
             )
             decPos += 1
             // Same cadence as the offline `generate` loop.
@@ -375,13 +433,17 @@ public extension VoxtralRealtimeModel {
     func makeStreamSession(
         temperature: Float = 0.0,
         maxTokens: Int = 4096,
-        transcriptionDelayMs: Int? = nil
+        transcriptionDelayMs: Int? = nil,
+        prefixTokenIds: [Int] = [],
+        wordNudge: VoxtralRealtimeWordNudge? = nil
     ) -> VoxtralRealtimeStreamSession {
         VoxtralRealtimeStreamSession(
             model: self,
             temperature: temperature,
             maxTokens: maxTokens,
-            transcriptionDelayMs: transcriptionDelayMs
+            transcriptionDelayMs: transcriptionDelayMs,
+            prefixTokenIds: prefixTokenIds,
+            wordNudge: wordNudge
         )
     }
 
@@ -393,6 +455,8 @@ public extension VoxtralRealtimeModel {
         audio: MLXArray,
         generationParameters: STTGenerateParameters = STTGenerateParameters(),
         chunkMs: Int = 480,
+        prefixTokenIds: [Int] = [],
+        wordNudge: VoxtralRealtimeWordNudge? = nil,
         onDelta: ((String) -> Void)? = nil
     ) -> STTOutput {
         let mono = audio.ndim > 1 ? audio.mean(axis: -1) : audio
@@ -401,7 +465,9 @@ public extension VoxtralRealtimeModel {
 
         let session = makeStreamSession(
             temperature: generationParameters.temperature,
-            maxTokens: generationParameters.maxTokens
+            maxTokens: generationParameters.maxTokens,
+            prefixTokenIds: prefixTokenIds,
+            wordNudge: wordNudge
         )
         let start = CFAbsoluteTimeGetCurrent()
 

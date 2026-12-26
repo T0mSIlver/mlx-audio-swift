@@ -35,3 +35,20 @@ for try await event in model.generateStream(audio: audio) {
     }
 }
 ```
+
+## Prefix-List Term Biasing and Low-Latency Word Nudge
+
+Online streaming sessions (`makeStreamSession`) and offline `generate` / `generateStream` accept
+optional prefix-list term biasing (`prefixTokenIds`) and greedy word nudging (`wordNudge`, for
+80 ms checkpoints):
+
+```swift
+let prefixIds = model.encodePrefixTerms(["Voxtral", "MLXAudioSTT", "GPT-4o"])
+let session = model.makeStreamSession(
+    transcriptionDelayMs: 80,
+    prefixTokenIds: prefixIds,
+    wordNudge: VoxtralRealtimeWordNudge(windowSize: 12, threshold: 0.5, wordBonus: 0.0)
+)
+// Extra 32-token-aligned silence-prefixed slots added when prefixIds.count > config.nLeftPadTokens.
+let extraSlots = session.prefixExtraTokens
+```
